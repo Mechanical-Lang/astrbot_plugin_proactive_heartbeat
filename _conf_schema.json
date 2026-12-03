@@ -1,0 +1,162 @@
+{
+  "enable": {
+    "description": "启用心跳主动",
+    "type": "bool",
+    "hint": "关闭后不再有任何主动发言。原有的 Conversa 请同时关闭，否则两边都会决定什么时候找你。",
+    "default": true
+  },
+  "heartbeat_interval_min": {
+    "description": "心跳间隔（分钟）",
+    "type": "int",
+    "hint": "每隔这么久递给她一次「现在的情况」，由她自己决定开不开口。默认 20。她可以选择沉默，所以间隔短不会变话痨。",
+    "default": 20
+  },
+  "jitter_sec": {
+    "description": "随机抖动（秒）",
+    "type": "int",
+    "hint": "每轮在间隔上再加 0~N 秒随机量，避免每天同一分钟准点开口。默认 120。",
+    "default": 120
+  },
+  "quiet_hours": {
+    "description": "免打扰时段",
+    "type": "string",
+    "hint": "该时段内不触发心跳，格式 HH:MM-HH:MM，支持跨天（如 23:00-07:00）。留空 = 不设。",
+    "default": ""
+  },
+  "fired_tag_keep": {
+    "description": "防重放记录保留条数",
+    "type": "int",
+    "hint": "同一轮心跳不会被重复触发；这里只保留最近这么多条防重放记录，防止状态文件无限增长。默认 20。",
+    "default": 20
+  },
+  "send_guard_enabled": {
+    "description": "离线保护",
+    "type": "bool",
+    "hint": "开启后：某个平台连续发送失败达阈值，就暂停该平台的主动消息，省掉后续昂贵的模型调用；下一次发送成功自动解除。只记在内存里，重启即清零（通道恢复了就该能说话）。默认关。",
+    "default": false
+  },
+  "send_guard_threshold": {
+    "description": "离线保护阈值（连续失败几次）",
+    "type": "int",
+    "hint": "连续发送失败达到这个次数就进入离线保护。默认 3（与 Conversa 一致）。仅在离线保护开启时生效。",
+    "default": 3
+  },
+  "no_reply_note_enabled": {
+    "description": "【甲】提醒她「连着几次没被接住」",
+    "type": "bool",
+    "hint": "开启后：她连着开口你都没回，插件会在提示词里如实告诉她「你已经连着 N 次没被接住」，让她自己抬高开口门槛。这是【加压力】，插件不拦她 —— 决定权仍在她。默认开。",
+    "default": true
+  },
+  "no_reply_soften_cap": {
+    "description": "【甲】提醒里报的次数上限（0 = 不封顶）",
+    "type": "int",
+    "hint": "提醒词里「你已经连着 N 次」的那个 N 最多报到多少。默认 0 = 不封顶，如实说真实次数。",
+    "default": 0
+  },
+  "no_reply_decay_enabled": {
+    "description": "【乙】按概率降低触发（省钱）",
+    "type": "bool",
+    "hint": "开启后：她连着开口你都没回，插件会自己掷骰子，按下面的概率决定这一轮要不要整个跳过 —— 跳过就不调用模型，是真的省一次调用（带长上下文的）。默认开。",
+    "default": true
+  },
+  "no_reply_decay": {
+    "description": "【乙】未回复后的下一次回复概率（累计相乘）",
+    "type": "float",
+    "hint": "0~1。这是「没得到回应之后，下一次仍然触发的概率」，而且是累计相乘的：设 0.8，则连着 1 次没回 → 80%，连着 2 次 → 64%，连着 3 次 → 51.2%……设 1.0 = 不降概率。默认 0.8。手动命令 /心跳 now 不受它影响。",
+    "default": 0.8
+  },
+  "target_sessions": {
+    "description": "目标会话",
+    "type": "list",
+    "hint": "要主动找的会话，格式如 cat_bot:FriendMessage:123456789。留空并开启下一项可自动从记忆库推断。",
+    "default": [],
+    "items": {
+      "type": "string"
+    }
+  },
+  "auto_discover_targets": {
+    "description": "自动发现目标会话",
+    "type": "bool",
+    "hint": "target_sessions 留空时，从记忆库的 session_map 里挑出最近的私聊会话。默认开。",
+    "default": true
+  },
+  "qq": {
+    "description": "你的 QQ 号",
+    "type": "string",
+    "hint": "用于读记忆库（记忆主键就是 QQ 号）。留空则从会话名里推断。",
+    "default": ""
+  },
+  "min_gap_after_user_min": {
+    "description": "你说话后的静默门槛（分钟）",
+    "type": "int",
+    "hint": "你刚说过话的这段时间内不主动开口，避免插到真实对话中间。默认 25。",
+    "default": 25
+  },
+  "include_status": {
+    "description": "带上当前状态",
+    "type": "bool",
+    "hint": "从「状态监控」插件无损读取你现在在干什么（前台窗口/媒体/锁定/熄屏）。默认开。",
+    "default": true
+  },
+  "context_char_cap": {
+    "description": "上下文总量上限（字符）",
+    "type": "int",
+    "hint": "递给她的一切加起来不超过这么多字符，超了从尾部截。默认 4000，0 = 不限。",
+    "default": 4000
+  },
+  "memory_data_dir": {
+    "description": "记忆库目录",
+    "type": "string",
+    "hint": "「记忆管理」插件的数据目录，留空用默认 data/plugin_data/astrbot_plugin_persona_memory。",
+    "default": ""
+  },
+  "memory_db": {
+    "description": "记忆库文件",
+    "type": "string",
+    "hint": "直接指定 memory.db 的完整路径。留空则用上面目录下的 memory.db。",
+    "default": ""
+  },
+  "silence_mark": {
+    "description": "沉默标记",
+    "type": "string",
+    "hint": "她不想说话时输出这个标记。插件识别到它就一条消息都不发。默认 <沉默>。",
+    "default": "<沉默>"
+  },
+  "history_mark": {
+    "description": "写进会话历史的占位短语",
+    "type": "string",
+    "hint": "★ 这不是发给模型的提示词。她开口后，会话记录里写的是这个短占位，让你翻记录时一眼认出「这句是她主动说的」。默认 [心跳主动]。",
+    "default": "[心跳主动]"
+  },
+  "prompt_template": {
+    "description": "心跳提示词模板（发给模型）",
+    "type": "text",
+    "hint": "默认已填好内置模板（你看到的就是真正会发出去的那段）。占位符：{context} {silence_mark} {now} {last_user} {last_ai} {time_since_last_chat} {status} {soften_note}。注意：这段只发给模型；写进会话历史的是上面的「历史占位短语」。清空它 = 回到内置模板。",
+    "default": "（系统心跳：这不是她在跟你说话，也不是谁在问你 —— 是系统隔一会儿给你一次开口的机会而已。）\n（你此刻有没有**非说不可**的事？有就正常说；没有就不说。）\n（不说不是失职，也不用交代。不想说时**只输出 {silence_mark} 这一个词**，前面后面都别加任何字 —— 这样系统一条消息都不会发出去，她那边看不见任何东西。）\n\n{context}"
+  },
+  "fixed_provider": {
+    "description": "固定模型",
+    "type": "string",
+    "hint": "用哪个模型做这次主动判断。留空用当前默认模型。",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "startup_delay_sec": {
+    "description": "启动后延迟（秒）",
+    "type": "int",
+    "hint": "启动后等这么久再开始第一轮心跳，避开初始化。默认 60。",
+    "default": 60
+  },
+  "between_sessions_sec": {
+    "description": "会话间隔（秒）",
+    "type": "int",
+    "hint": "多个目标会话之间隔多久。默认 5。",
+    "default": 5
+  },
+  "dry_run": {
+    "description": "只打印不发送",
+    "type": "bool",
+    "hint": "调试用：把要递给她的一切打进日志，不真的调用模型、不发消息。默认关。",
+    "default": false
+  }
+}

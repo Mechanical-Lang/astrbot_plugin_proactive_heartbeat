@@ -1,0 +1,14 @@
+# 统一换行，避免 Windows/Linux 互相改行
+* text=auto eol=lf
+
+# 二进制
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.dll binary
+
+# Windows 脚本保留 CRLF（cmd 对 LF 兼容差）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

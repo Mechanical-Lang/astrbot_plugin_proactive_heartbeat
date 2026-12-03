@@ -1,0 +1,28 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python 语法
+        run: python -m compileall -q .
+
+      - name: 元数据基本校验
+        run: |
+          python - <<'EOF'
+          import re
+          t = open('metadata.yaml', encoding='utf-8').read()
+          for k in ('name', 'display_name', 'author', 'version', 'desc', 'repo'):
+              assert re.search(rf'^{k}\s*:', t, re.M), f'metadata.yaml 缺少 {k}'
+          print('metadata OK')
+          EOF

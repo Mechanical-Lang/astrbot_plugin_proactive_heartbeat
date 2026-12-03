@@ -1,0 +1,7 @@
+name: astrbot_plugin_proactive_heartbeat
+display_name: 心跳主动 Heartbeat
+desc: 每 20 分钟把「当前状态 + 长期记忆 + 最近对话」递给她一次，由她自己决定开不开口。不想说就输出沉默标记，一条消息都不会发出去。
+version: v0.1.1
+author: Mechanical_Lang
+repo: "https://github.com/Mechanical-Lang/astrbot_plugin_proactive_heartbeat"
+astrbot_version: ">=4.30.0"
