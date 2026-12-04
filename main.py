@@ -254,6 +254,18 @@ def _is_self_talk(text: str) -> bool:
     return bool(re.search(r"(我|这条|本轮|本|先|还是|现在)", t)) and len(t) <= 40
 
 
+def _is_chat_provider(prov) -> bool:
+    """这个 provider 能不能当对话模型用（不 import 具体类，跨版本也不炸）。
+
+    `get_provider_by_id()` 返回的是**所有类型**的 provider 实例
+    （chat / tts / stt / embedding / rerank / decision）。插件的 `fixed_provider`
+    是个自由填写的下拉框，填错类型（或那个 ID 后来被改成别的模型）时，
+    直接塞给 `build_main_agent` 只会在下游报一句看不懂的错。
+    对话模型一定有 `text_chat()`，别的没有 —— 用它判断够用且不用管版本差异。
+    """
+    return callable(getattr(prov, "text_chat", None))
+
+
 def _is_silence(text: str) -> bool:
     """她这条算不算「不说话」。
 
@@ -1019,6 +1031,31 @@ class ProactiveHeartbeat(Star):
 
         astr_conf = self.context.get_config(umo=umo) or {}
         provider_settings = astr_conf.get("provider_settings", {}) if astr_conf else {}
+
+        # ★ 模型选择要**跟着 AstrBot 的默认配置走**（2026-12-04 修）。
+        #
+        # 4.x 的模型选择与候选链都在 `agent.config.model` 里：
+        #   provider_id            = 默认模型（`_resolve_using_provider` 只在这个位置读）
+        #   fallback_provider_ids  = 候选模型，官方 runner 会按顺序逐个重试
+        #   request_max_retries    = 单模型的请求重试次数
+        # 以前插件一个都没读，只认自己的 `fixed_provider`：
+        #   · 填了固定模型 → 只传它一个，**候选链一条都没递进去**
+        #     → 它一挂（本机 lm_studio 没起 / 401 / 模型改名），这轮就整轮失败；
+        #   · 没填 → 交给管道选默认模型，但同样没有候选兜底。
+        # 日志里那句 "All chat models failed: APIConnectionError" 就是这么来的
+        # （2026-12-04 实测：15:31~20:32 每轮一条，还被当成"她说过的话"发出去并写进历史）。
+        # 官方 runner 本来就支持 `[主模型, *候选]` 依次重试（tool_loop_agent_runner
+        # `_iter_llm_responses_with_fallback`），我们要做的只是把候选名单递进去。
+        agent_conf = astr_conf.get("agent") or {}
+        runner_conf = agent_conf.get("config") or {}
+        model_conf = runner_conf.get("model") or {}
+        misc_conf = runner_conf.get("misc") or {}
+        fallback_ids = [
+            str(x).strip()
+            for x in (model_conf.get("fallback_provider_ids") or [])
+            if isinstance(x, str) and str(x).strip()
+        ]
+
         fields = getattr(MainAgentBuildConfig, "__dataclass_fields__", {})
         kwargs = {
             "tool_call_timeout": provider_settings.get("tool_call_timeout", 120),
@@ -1046,11 +1083,32 @@ class ProactiveHeartbeat(Star):
             # 4.30 起 send_message_to_user 工具默认不再注入，主动轮必须显式打开，
             # 否则「模型自己用工具发消息」这条路径整个消失（只剩她输出文本再发）。
             "enable_message_delivery": True,
+            # ↓ 跟随 AstrBot 默认配置的三项：候选模型 / 单模型重试 / 最大步数
+            "fallback_provider_ids": fallback_ids,
+            "request_max_retries": model_conf.get("request_max_retries", 5),
+            "max_steps": misc_conf.get("max_steps", 128),
         }
         config = MainAgentBuildConfig(**{k: v for k, v in kwargs.items() if k in fields})
 
+        # 固定模型（插件自己的配置项）：填了优先用它，但**它不可用时要回落到默认模型**，
+        # 而不是拿着 None 一路走下去 / 或者在候选链里重复它。
         fixed_id = str(self._g("fixed_provider", "") or "").strip()
         provider = self.context.get_provider_by_id(fixed_id) if fixed_id else None
+        if provider is not None and not _is_chat_provider(provider):
+            # 选到了非对话模型（embedding / tts / rerank 之类），传过去只会报错
+            logger.warning(
+                f"[{PLUGIN_NAME}] 固定模型 {fixed_id} 不是对话模型，改用默认模型: {umo}"
+            )
+            provider = None
+        if fixed_id and provider is None:
+            logger.warning(
+                f"[{PLUGIN_NAME}] 固定模型 {fixed_id} 不可用（被删/没加载），"
+                f"改用默认模型 + 候选: {umo}"
+            )
+        if fallback_ids:
+            logger.info(
+                f"[{PLUGIN_NAME}] 本轮模型：{fixed_id or '默认'} | 候选 {fallback_ids}: {umo}"
+            )
 
         # ★ 接上「原对话」——这是整件事的关键，也是最容易搞错的一步。
         #
@@ -1110,6 +1168,20 @@ class ProactiveHeartbeat(Star):
             pass
 
         resp = runner.get_final_llm_resp()
+
+        # ★ 全模型都失败时，runner 会吐一条 `role="err"` 的响应，正文是
+        #   "All chat models failed: XXXError: ..."（tool_loop_agent_runner.py:894-900）。
+        # 以前这里只取 `completion_text`，于是这句**报错**被她"说"了出去，
+        # 还写进了会话历史（2026-12-04 实测：每轮一条，历史被污染）。
+        # 失败就是失败：不发消息、不写历史、不记状态，下轮再试。
+        if resp is not None and str(getattr(resp, "role", "") or "").lower() == "err":
+            err_text = (getattr(resp, "completion_text", "") or "").strip()
+            logger.warning(
+                f"[{PLUGIN_NAME}] ⚠️ 本轮模型全部失败，跳过（不发消息、不写历史）: "
+                f"{err_text[:200]} | {umo}"
+            )
+            return None
+
         text = (getattr(resp, "completion_text", "") or "").strip() if resp else ""
 
         # 剃掉历史占位标记：万一模型把它当成话的一部分复述出来

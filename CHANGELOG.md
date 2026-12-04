@@ -2,6 +2,12 @@
 
 格式：`## [版本] - YYYY-MM-DD`，只记对外可见的行为变化。
 
+## [Unreleased]
+
+- 主动轮的模型选择改为**跟随 AstrBot 的默认配置**：读取 `agent.config.model.provider_id`（由框架解析）并把 `fallback_provider_ids`、`request_max_retries` 与 `agent.config.misc.max_steps` 传给 `MainAgentBuildConfig`，主模型请求失败时按候选链自动重试。
+- `fixed_provider` 不可用时不再静默失败：该 ID 不存在、或选到了非对话模型（无 `text_chat`，如 embedding/tts），自动回落到默认模型并记一条 WARN。
+- 全部模型都失败时（框架返回 `role="err"` 的响应）不再把 `All chat models failed: …` 当成回复发出去、也不写进会话历史，只记 WARN 并跳过本轮。
+
 ## [0.1.1] - 2026-12-02
 
 - 适配 AstrBot **4.30.0**：主动轮改用 `AgentWakeupEvent` + `build_main_agent`，事件需要 `platform_meta`，通过 `context.get_platform_inst()` 解析；平台缺失时跳过该会话。
