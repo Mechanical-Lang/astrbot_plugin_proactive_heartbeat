@@ -1049,46 +1049,31 @@ class ProactiveHeartbeat(Star):
         agent_conf = astr_conf.get("agent") or {}
         runner_conf = agent_conf.get("config") or {}
         model_conf = runner_conf.get("model") or {}
-        misc_conf = runner_conf.get("misc") or {}
         fallback_ids = [
             str(x).strip()
             for x in (model_conf.get("fallback_provider_ids") or [])
             if isinstance(x, str) and str(x).strip()
         ]
 
-        fields = getattr(MainAgentBuildConfig, "__dataclass_fields__", {})
-        kwargs = {
-            "tool_call_timeout": provider_settings.get("tool_call_timeout", 120),
-            "tool_schema_mode": provider_settings.get("tool_schema_mode", "full"),
-            "streaming_response": False,
-            "sanitize_context_by_modalities": provider_settings.get(
-                "sanitize_context_by_modalities", False
-            ),
-            "context_limit_reached_strategy": provider_settings.get(
-                "context_limit_reached_strategy", "truncate_by_turns"
-            ),
-            "llm_compress_instruction": provider_settings.get("llm_compress_instruction", ""),
-            "llm_compress_provider_id": provider_settings.get("llm_compress_provider_id", ""),
-            "max_context_length": provider_settings.get("max_context_length", -1),
-            "dequeue_context_length": provider_settings.get("dequeue_context_length", 1),
-            "llm_safety_mode": False,
-            "safety_mode_strategy": provider_settings.get("safety_mode_strategy", "system_prompt"),
-            "computer_use_runtime": provider_settings.get("computer_use_runtime", "local"),
-            "sandbox_cfg": provider_settings.get("sandbox", {}),
-            "provider_settings": provider_settings,
-            "timezone": astr_conf.get("timezone"),
-            "max_quoted_fallback_images": provider_settings.get(
-                "max_quoted_fallback_images", 20
-            ),
-            # 4.30 起 send_message_to_user 工具默认不再注入，主动轮必须显式打开，
-            # 否则「模型自己用工具发消息」这条路径整个消失（只剩她输出文本再发）。
-            "enable_message_delivery": True,
-            # ↓ 跟随 AstrBot 默认配置的三项：候选模型 / 单模型重试 / 最大步数
-            "fallback_provider_ids": fallback_ids,
-            "request_max_retries": model_conf.get("request_max_retries", 5),
-            "max_steps": misc_conf.get("max_steps", 128),
-        }
-        config = MainAgentBuildConfig(**{k: v for k, v in kwargs.items() if k in fields})
+        # ★ H7（2026-12-06）：构建配置改用官方 `MainAgentBuildConfig.from_config()`。
+        #
+        # 旧做法从 `provider_settings` 手拼 kwargs，但 4.x 的压缩/超时/步数设置在
+        # `agent.config.misc` 与 `agent.config.compression`——provider_settings 里
+        # 根本没有那些键，于是 WebUI 配置（max_turns=100 / trim_turns=50 /
+        # llm_compress / 超时180）全部静默失效，每轮把整份历史原样发
+        # （12-04 实测 107 条 / 299,210 字符）；H6 候选链生效后，本地模型一挂
+        # 这几十万字符就直接打付费 deepseek。
+        # from_config 从官方位置读，与官方 runner 同一入口。
+        config = MainAgentBuildConfig.from_config(astr_conf)
+        # 只覆盖插件明确要求的几项（其余一律跟官方解析走）：
+        config.streaming_response = False        # 主动轮必须非流式
+        config.enable_message_delivery = True    # 4.30 起 send 工具默认不注入，主动轮必须显式开
+        config.llm_safety_mode = False           # 插件有意关闭（保持引入前行为）
+        # 保持现状：旧代码此项默认 "local"，from_config 默认 "none"；
+        # provider_settings 没有该键时仍回落 "local"，不悄悄改行为。
+        config.computer_use_runtime = provider_settings.get("computer_use_runtime", "local")
+        # 候选名单沿用 H6 的空串过滤（from_config 不过滤）
+        config.fallback_provider_ids = fallback_ids
 
         # 固定模型（插件自己的配置项）：填了优先用它，但**它不可用时要回落到默认模型**，
         # 而不是拿着 None 一路走下去 / 或者在候选链里重复它。
