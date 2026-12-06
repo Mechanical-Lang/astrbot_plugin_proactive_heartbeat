@@ -138,6 +138,24 @@ class FakeContextLegacy(FakeContext):
 
 
 async def main():
+    # ★ H10（2026-12-06）：测试不得写线上 astrbot.log。
+    #   实测机制：`import astrbot.core.log` 这一步**自身**就完成了日志配置并挂上
+    #   文件 sink（指向线上 <data>/logs/astrbot.log，绝对路径，切工作目录防不住）。
+    #   所以：import 之后先把已挂的 sink 摘掉，再把 `_resolve_log_path` 重定向到
+    #   测试临时目录（防后续 configure_logger 再挂回线上）。只补丁不摘除 = 无效。
+    try:
+        import importlib
+        _alog = importlib.import_module("astrbot.core.log")
+        _lm = _alog.LogManager
+        _fid = getattr(_lm, "_file_sink_id", None)
+        if _fid is not None:
+            _lm._remove_sink(_fid)
+            _lm._file_sink_id = None
+        _lm._resolve_log_path = classmethod(
+            lambda cls, configured_path=None: os.path.join(_RUN_DIR, "test-offline.log")
+        )
+    except Exception as e:
+        print(f"WARN: H10 日志隔离补丁失败: {e}")
     mod = load_plugin_module()
     print(f"模块加载 OK — HAS_AGENT_PIPELINE={mod.HAS_AGENT_PIPELINE}\n")
 
