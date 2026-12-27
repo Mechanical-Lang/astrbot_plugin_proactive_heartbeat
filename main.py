@@ -1412,10 +1412,331 @@ class ProactiveHeartbeat(Star):
                 msgs = []
             if not isinstance(msgs, list):
                 msgs = []
-            return [m for m in msgs if isinstance(m, dict)]
+            msgs = [m for m in msgs if isinstance(m, dict)]
+            return await self._cap_history(msgs, umo)
         except Exception as e:
             logger.warning(f"[{PLUGIN_NAME}] 取会话历史失败（本轮没有历史）: {e!r}")
             return []
+
+    # ★ 2026-12-14 新增：历史太长就「分段汇总」，不是直接砍掉（主人定的做法）
+    #
+    # 【为什么必须做】实测 2026-12-13 17:44 日志：
+    #     本轮带上会话历史 283 条（1052738 字符）
+    # 而 agent.config 的 compression（max_turns=100 / trim_turns=50 /
+    # overflow_strategy=llm_compress）**在这条路径上根本不生效** ——
+    # `_ask_pipeline` 自己传了 `req`，`build_main_agent` 就不会走
+    # `collect_initial_request()`，压缩那段一次都不执行。
+    # 于是每个心跳轮都把**整份历史**原样发出去。
+    #
+    # 后果（同一天日志实测）：
+    #   · strata 21:31–23:43 反复挂：16 次 Connection error（每次 5 轮重试）
+    #     + 2 次 409 "That model ID is not loaded"
+    #   · 挂了就回落 deepseek-flash，而 request_max_retries=5
+    #     → 整段上下文最多重发 5 次再回落，直接烧钱
+    #   · strata max_context_tokens=256000，1M 字符早就超了
+    #
+    # 【怎么做｜主人 2026-12-14 01:50 定】不要"砍前面只留最近"——那等于把老对话扔了。
+    # 改成 map-reduce：
+    #   1. 尾巴最近 `hist_tail_keep` 条**原样保留**（她说话要贴着最近的话）
+    #   2. 前面的老历史按 `hist_chunk_size` 条（默认 20）切段，每段单独压成一小段摘要
+    #   3. 各段摘要再合并成一份总摘要
+    #   4. 装回去＝ [system(若有)] + [一段"这是前情摘要"] + 尾巴原文
+    #
+    # 【为什么不会每轮都重算】分段是从**前面**切的，段边界稳定：
+    # 老历史只在末尾变长，所以只有最后一段需要重压，前面的段直接吃缓存。
+    # 缓存落盘在 plugin_data 下，重启也不丢。合并那步只在某段摘要变了才重跑。
+    # 再加 `hist_recompress_min_new`（默认 10）：最后一段没攒够新消息就沿用旧摘要。
+    #
+    # 【任何一步失败都退回截断】绝不让整轮崩掉——摘要压不出来就退化成
+    # "保留最近 N 条"，最差也就是丢前文，不会比修之前更糟。
+    _HIST_CACHE_NAME = "hist_summary_cache.json"
+
+    def _hist_cache_path(self):
+        import os
+        try:
+            base = os.path.dirname(os.path.abspath(__file__))
+            d = os.path.join(os.path.dirname(base), "astrbot_plugin_proactive_heartbeat")
+            os.makedirs(d, exist_ok=True)
+            return os.path.join(d, self._HIST_CACHE_NAME)
+        except Exception:
+            return None
+
+    def _hist_cache_load(self) -> dict:
+        p = self._hist_cache_path()
+        if not p:
+            return {}
+        try:
+            import os
+            if not os.path.exists(p):
+                return {}
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"[{PLUGIN_NAME}] 历史摘要缓存读取失败（当作空的）: {e!r}")
+            return {}
+
+    def _hist_cache_save(self, data: dict) -> None:
+        p = self._hist_cache_path()
+        if not p:
+            return
+        try:
+            import os, tempfile
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, p)          # 原子替换，写一半崩了也不会留半个文件
+        except Exception as e:
+            logger.warning(f"[{PLUGIN_NAME}] 历史摘要缓存写入失败: {e!r}")
+
+    @staticmethod
+    def _hist_fp(msgs: list[dict]) -> str:
+        """一段历史的指纹：条数 + 内容哈希。用来判断这段有没有变。"""
+        import hashlib
+        h = hashlib.md5()
+        h.update(str(len(msgs)).encode())
+        for m in msgs:
+            c = m.get("content", "")
+            if isinstance(c, list):
+                c = json.dumps(c, ensure_ascii=False)
+            h.update(str(c).encode("utf-8", "ignore"))
+        return h.hexdigest()[:16]
+
+    @staticmethod
+    def _hist_text(m: dict) -> str:
+        c = m.get("content", "")
+        if isinstance(c, list):
+            out = []
+            for part in c:
+                if isinstance(part, dict):
+                    out.append(str(part.get("text") or part.get("type") or ""))
+                else:
+                    out.append(str(part))
+            c = " ".join(x for x in out if x)
+        return str(c or "").strip()
+
+    def _hist_fmt(self, msgs: list[dict], per_msg_chars: int) -> str:
+        """把一段历史拼成给模型看的文本；单条太长就截，免得一段本身就爆。"""
+        lines = []
+        for m in msgs:
+            role = "小浪" if m.get("role") == "user" else ("汐澜" if m.get("role") == "assistant" else m.get("role", ""))
+            t = self._hist_text(m).replace("\n", " ")
+            if per_msg_chars > 0 and len(t) > per_msg_chars:
+                t = t[:per_msg_chars] + "…"
+            lines.append(f"{role}: {t}")
+        return "\n".join(lines)
+
+    async def _hist_llm(self, prompt: str, umo: str) -> str | None:
+        """调一次纯文本补全。拿不到模型就返回 None（交给上层退化成截断）。"""
+        try:
+            provider = None
+            try:
+                provider = self.context.get_using_provider(umo=umo)
+            except Exception:
+                provider = None
+            if provider is None:
+                try:
+                    cfg = self.context.get_config(umo=umo) or {}
+                    pid = ((cfg.get("agent") or {}).get("config") or {}).get("model", {}).get("provider_id")
+                    if pid:
+                        provider = self.context.get_provider_by_id(pid)
+                except Exception:
+                    provider = None
+            if provider is None:
+                return None
+            resp = await provider.text_chat(prompt=prompt)
+            return (getattr(resp, "completion_text", "") or "").strip() or None
+        except Exception as e:
+            logger.warning(f"[{PLUGIN_NAME}] 历史摘要模型调用失败: {e!r}")
+            return None
+
+    async def _cap_history(self, msgs: list[dict], umo: str) -> list[dict]:
+        if not msgs:
+            return msgs
+
+        enabled = bool(self._g("hist_compress_enabled", True))
+        tail_keep = int(self._g("hist_tail_keep", 30) or 0)
+        chunk_size = int(self._g("hist_chunk_size", 20) or 20)
+        total_cap = int(self._g("hist_total_char_cap", 100000) or 0)
+
+        if not enabled:
+            return msgs
+        # total_cap<=0 = 不限字符 → 没有要守的上限，就别压（保持旧行为）
+        if total_cap <= 0:
+            return msgs
+        cur_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs)
+        # 没超字符上限 → 不用压，原样发
+        if cur_chars <= total_cap:
+            return msgs
+        # 条数本来就不多 → 也不压
+        if tail_keep <= 0 or len(msgs) <= tail_keep:
+            return msgs
+
+        pinned = 1 if msgs[0].get("role") == "system" else 0
+        head = msgs[:pinned]                     # 人设那条永远原样留
+        body = msgs[pinned:]
+
+        # ★ 尾巴不能只按"条数"留——2026-12-14 自测发现：
+        #   30 条 × 3700 字＝11.1 万字符，光尾巴就超了 10 万的上限，
+        #   于是摘要白做、最后又被兜底打回去，等于什么都没干。
+        #   改成"条数 + 字符"双上限：从后往前加，加到哪个先到就停。
+        #   尾巴预算给总上限的 60%，剩下的留给摘要和余量。
+        tail_budget = int(total_cap * 0.6) if total_cap > 0 else 0
+        tail, tchars = [], 0
+        for m in reversed(body):
+            n = len(json.dumps(m, ensure_ascii=False))
+            if tail and ((tail_keep and len(tail) >= tail_keep)
+                         or (tail_budget and tchars + n > tail_budget)):
+                break
+            tail.append(m)
+            tchars += n
+            if tail_keep and len(tail) >= tail_keep:
+                break
+        tail.reverse()
+
+        if not tail:
+            return msgs
+        taken = len(body) - len(tail)
+        older = body[:taken]
+        if not older:
+            return msgs
+
+        chunk_size = max(1, chunk_size)
+        per_msg_chars = int(self._g("hist_chunk_msg_chars", 1500) or 0)
+        seg_target = int(self._g("hist_seg_summary_chars", 200) or 200)
+        total_target = int(self._g("hist_total_summary_chars", 900) or 900)
+        recompress_min_new = int(self._g("hist_recompress_min_new", 10) or 0)
+
+        cache = self._hist_cache_load()
+        key = str(umo)
+        st = cache.get(key) if isinstance(cache.get(key), dict) else {}
+        segs = st.get("segs") if isinstance(st.get("segs"), list) else []
+
+        # ---- 第一层：把 older 按 chunk_size 切段，逐段压 ----
+        chunks = [older[i:i + chunk_size] for i in range(0, len(older), chunk_size)]
+        new_segs = []
+        changed = False
+        for idx, ch in enumerate(chunks):
+            fp = self._hist_fp(ch)
+            old = segs[idx] if idx < len(segs) and isinstance(segs[idx], dict) else None
+            if old and old.get("fp") == fp:
+                new_segs.append(old)             # 没变，直接吃缓存
+                continue
+            # 最后一段：新消息没攒够就沿用旧摘要（省钱）
+            if (old and idx == len(chunks) - 1 and recompress_min_new > 0):
+                covered = int(old.get("n") or 0)
+                if len(ch) - covered < recompress_min_new:
+                    new_segs.append(old)
+                    continue
+            text = await self._hist_llm(
+                "下面是两个人聊天的一段记录。请把它压成一小段摘要，"
+                f"{seg_target} 字以内，保留：聊了什么事、得出的结论、约定的时间、"
+                "他身体的情况（吃了没、难受不难受）、还没做完的事。"
+                "只输出摘要本身，不要加标题、不要客套。\n\n" + self._hist_fmt(ch, per_msg_chars),
+                umo,
+            )
+            if text:
+                new_segs.append({"fp": fp, "n": len(ch), "text": text.strip()})
+                changed = True
+            elif old:
+                new_segs.append(old)      # 这段压不出来但还有旧摘要，先用旧的
+            else:
+                new_segs.append(None)     # 没旧的也没新的 → 下面整轮退化
+
+        if not new_segs or any(not s for s in new_segs):
+            # 有一段压不出来 → 整轮退化成截断，别拼半份摘要误导她
+            return self._hist_fallback(msgs, pinned, tail_keep, total_cap, umo)
+
+        # ---- 第二层：各段摘要合并成一份 ----
+        merged_fp = self._hist_fp([{"content": s["text"]} for s in new_segs])
+        summary = st.get("total") if isinstance(st.get("total"), str) else ""
+        if st.get("total_fp") != merged_fp or not summary:
+            txt = await self._hist_llm(
+                "下面是同一场聊天的几段摘要，按时间先后排列。"
+                f"请把它们合并成一份连贯的前情摘要，{total_target} 字以内，"
+                "保留：最近聊了什么、约定的事、他的身体状况、还没做完的事。"
+                "用第三人称叙述，不要分点、不要标题。\n\n"
+                + "\n\n".join(f"【第{i+1}段】{s['text']}" for i, s in enumerate(new_segs)),
+                umo,
+            )
+            if txt:
+                summary = txt.strip()
+                st["total"] = summary
+                st["total_fp"] = merged_fp
+                changed = True
+            elif not summary:
+                return self._hist_fallback(msgs, pinned, tail_keep, total_cap, umo)
+
+        st["segs"] = new_segs
+        st["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        cache[key] = st
+        self._hist_cache_save(cache)
+
+        # ---- 装回去 ----
+        out = list(head)
+        out.append({
+            "role": "user",
+            "content": (
+                "【以下是我们之前聊天的前情摘要，不是你现在要回的话】\n" + summary
+            ),
+        })
+        out.append({"role": "assistant", "content": "好，我知道了，我接着。"})
+        out.extend(tail)
+
+        # 兜底：摘要本身可能写长了，把尾巴再往回收一点，直到进上限。
+        # （尾巴已经按 60% 预算选过，正常不会触发；这里只防摘要超长）
+        if total_cap > 0:
+            while len(out) > pinned + 1:
+                out_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in out)
+                if out_chars <= total_cap:
+                    break
+                # 从尾巴那头收（倒数第二条起才是原文，摘要那两条不能动）
+                cut = None
+                for k in range(len(out) - 1, pinned, -1):
+                    if out[k].get("role") in ("user", "assistant"):
+                        cut = k
+                        break
+                if cut is None:
+                    break
+                out.pop(cut)
+            else:
+                out = list(head)
+        out_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in out)
+
+        logger.info(
+            f"[{PLUGIN_NAME}] 历史已分段汇总：{len(msgs)} 条 → {len(out)} 条"
+            f"（摘要 {len(summary)} 字 / 覆盖前 {len(older)} 条 / {len(new_segs)} 段，"
+            f"尾巴原样 {len(tail)} 条）；{cur_chars} → {out_chars} 字符"
+            f"{'（本轮重算了摘要）' if changed else '（全部吃缓存）'} | {umo}"
+        )
+        return out
+
+    def _hist_fallback(self, msgs, pinned, tail_keep, total_cap, umo) -> list:
+        """摘要压不出来时的退路：保留最近 tail_keep 条（外加钉住的 system）。
+
+        ★ 这里也必须按字符收——2026-12-14 自测发现只按条数留 30 条时，
+          30×3700 字＝11.2 万字符，照样超上限，等于退化完还是爆。
+        """
+        head = msgs[:pinned]
+        body = msgs[pinned:]
+        budget = int(total_cap * 0.8) if total_cap > 0 else 0
+        keep, chars = [], 0
+        for m in reversed(body):
+            n = len(json.dumps(m, ensure_ascii=False))
+            if keep and ((tail_keep and len(keep) >= tail_keep)
+                         or (budget and chars + n > budget)):
+                break
+            keep.append(m)
+            chars += n
+            if tail_keep and len(keep) >= tail_keep:
+                break
+        keep.reverse()
+        out = list(head) + keep
+        logger.warning(
+            f"[{PLUGIN_NAME}] 历史摘要没做成，这一轮退回截断："
+            f"只保留最近 {len(keep)} 条 / {chars} 字符（原 {len(msgs)} 条）| {umo}"
+        )
+        return out
 
     async def _last_messages(self, umo: str) -> tuple[str, str]:
         """从会话历史里取最近的 user / assistant 各一句（给占位符用）。

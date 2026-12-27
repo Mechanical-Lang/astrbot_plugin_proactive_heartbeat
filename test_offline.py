@@ -330,6 +330,22 @@ async def main():
           "{context}" in mod.DEFAULT_PROMPT_TEMPLATE
           and "{silence_mark}" in mod.DEFAULT_PROMPT_TEMPLATE)
 
+    # ★ H11 回归（2026-12-27）：hist_* 8 个配置项必须在 schema 里，默认值与 main.py 兜底一致
+    _hist_defaults = {
+        "hist_compress_enabled": True,
+        "hist_total_char_cap": 100000,
+        "hist_tail_keep": 30,
+        "hist_chunk_size": 20,
+        "hist_recompress_min_new": 10,
+        "hist_seg_summary_chars": 200,
+        "hist_total_summary_chars": 900,
+        "hist_chunk_msg_chars": 1500,
+    }
+    for _k, _v in _hist_defaults.items():
+        check(f"★ H11 schema 含 {_k} 且默认值 = {_v!r}",
+              _k in _schema and _schema[_k].get("default") == _v,
+              f"实际 {_schema.get(_k, {}).get('default')!r}")
+
     # 清空配置时也必须回到内置模板（不能变成空提示词）
     plugin.cfg["prompt_template"] = ""
     p_empty = plugin._build_prompt("【测试上下文】", umo="cat_bot:FriendMessage:123456789",

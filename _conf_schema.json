@@ -104,6 +104,54 @@
     "hint": "递给她的一切加起来不超过这么多字符，超了从尾部截。默认 4000，0 = 不限。",
     "default": 4000
   },
+  "hist_compress_enabled": {
+    "description": "历史过长时分段汇总（H11）",
+    "type": "bool",
+    "hint": "开启后：心跳带上的会话历史超过字符上限时，老历史按段压成摘要、最近若干条原样保留，不再把整份历史发给模型。默认开；关掉＝整份原样发（会爆上下文）。",
+    "default": true
+  },
+  "hist_total_char_cap": {
+    "description": "历史 JSON 字符总上限",
+    "type": "int",
+    "hint": "历史 JSON 总字符数超过这个值才触发分段汇总。默认 100000；设 0 = 不限（等于不压）；设太小＝她丢前文。",
+    "default": 100000
+  },
+  "hist_tail_keep": {
+    "description": "最近历史原样保留条数",
+    "type": "int",
+    "hint": "尾巴最多原样留这么多条（同时受总上限 60% 的字符预算约束，先到先停）。默认 30。",
+    "default": 30
+  },
+  "hist_chunk_size": {
+    "description": "老历史分段大小（条）",
+    "type": "int",
+    "hint": "前面的老历史按多少条切一段去压。默认 20。",
+    "default": 20
+  },
+  "hist_recompress_min_new": {
+    "description": "最后一段攒够多少条新消息才重压",
+    "type": "int",
+    "hint": "不足这个条数就沿用已缓存的旧摘要，不重复调模型。默认 10；设 0 = 每轮都重算（费）。",
+    "default": 10
+  },
+  "hist_seg_summary_chars": {
+    "description": "每段摘要目标字数",
+    "type": "int",
+    "hint": "单段压成多少字的小摘要。默认 200。",
+    "default": 200
+  },
+  "hist_total_summary_chars": {
+    "description": "合并后总摘要目标字数",
+    "type": "int",
+    "hint": "各段摘要再合并成一份总摘要的目标字数。默认 900。",
+    "default": 900
+  },
+  "hist_chunk_msg_chars": {
+    "description": "单条消息送摘要前截断长度（字符）",
+    "type": "int",
+    "hint": "防单条消息太长把一段撑爆。默认 1500；设 0 = 不截。",
+    "default": 1500
+  },
   "memory_data_dir": {
     "description": "记忆库目录",
     "type": "string",
