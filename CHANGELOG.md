@@ -2,7 +2,7 @@
 
 格式：`## [版本] - YYYY-MM-DD`，只记对外可见的行为变化。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
 
 - 新增可选的个人消息端阅读状态接入（H14，默认关）：`read_state_enabled` 开启后，每轮心跳（仅主人私聊）向本机个人消息端的只读接口问一次阅读/未读状态，在上下文里多一节【你的个人消息端阅读状态】；个人端离线、无可靠已读记录或请求失败一律写明「读不到，不作数」，并明确「未读只代表没在个人消息端读，不代表没看见」。
 - 新增 6 个配置项：`read_state_enabled`、`read_state_url`、`read_state_token_file`、`read_state_conversation`、`read_state_timeout_sec`、`read_state_nudge_min`；口令只从文件读、不进日志；失败按 10 分钟限频 WARN。
