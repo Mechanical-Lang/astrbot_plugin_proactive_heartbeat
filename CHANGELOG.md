@@ -2,6 +2,13 @@
 
 格式：`## [版本] - YYYY-MM-DD`，只记对外可见的行为变化。
 
+## [Unreleased]
+
+- 新增可选的个人消息端阅读状态接入（H14，默认关）：`read_state_enabled` 开启后，每轮心跳（仅主人私聊）向本机个人消息端的只读接口问一次阅读/未读状态，在上下文里多一节【你的个人消息端阅读状态】；个人端离线、无可靠已读记录或请求失败一律写明「读不到，不作数」，并明确「未读只代表没在个人消息端读，不代表没看见」。
+- 新增 6 个配置项：`read_state_enabled`、`read_state_url`、`read_state_token_file`、`read_state_conversation`、`read_state_timeout_sec`、`read_state_nudge_min`；口令只从文件读、不进日志；失败按 10 分钟限频 WARN。
+- `read_state_nudge_min` > 0 时，只有「个人端在线 + 有可靠已读记录 + 有未读 + 等待满阈值分钟」才在提示词末尾追加一句轻提示（默认 0 = 关）。
+- 离线测试：`test_offline.py` 补 63 项 H14 断言（默认 229 项）。
+
 ## [0.1.2] - 2026-12-27
 
 - 主动轮的模型选择改为**跟随 AstrBot 的默认配置**：读取 `agent.config.model.provider_id`（由框架解析），并把 `fallback_provider_ids`、`request_max_retries` 与 `agent.config.misc.max_steps` 传给 `MainAgentBuildConfig`，主模型请求失败时按候选链自动重试。

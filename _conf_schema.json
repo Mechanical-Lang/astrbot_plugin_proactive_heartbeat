@@ -98,6 +98,42 @@
     "hint": "从「状态监控」插件无损读取你现在在干什么（前台窗口/媒体/锁定/熄屏）。默认开。",
     "default": true
   },
+  "read_state_enabled": {
+    "description": "读取个人消息端阅读状态（H14）",
+    "type": "bool",
+    "hint": "开启后：每轮心跳（仅主人私聊）向本机个人消息端的只读接口问一次「主人读没读、有几条未读」，在上下文里多一节【你的个人消息端阅读状态】。默认关；关掉＝完全不请求、上下文和提示词与改造前一致。开了但个人端没开/口令不对＝每轮多一行「读不到，不作数」并限频 WARN；注意未读只代表没在个人消息端读，不代表没看见。",
+    "default": false
+  },
+  "read_state_url": {
+    "description": "个人消息端只读接口地址（H14）",
+    "type": "string",
+    "hint": "GET 只读接口的完整地址，只支持 http/https、仅本机回环可用。默认 http://127.0.0.1:6200/api/ai/read-state。仅在 read_state_enabled 开启时生效；改错＝读不到（每轮上下文写「不作数」＋限频 WARN，不影响发消息）。",
+    "default": "http://127.0.0.1:6200/api/ai/read-state"
+  },
+  "read_state_token_file": {
+    "description": "只读接口口令文件（H14）",
+    "type": "string",
+    "hint": "放着个人消息端 aiRead 口令的文本文件路径（一行，首尾空白忽略）。口令不写在配置里也不进日志。仅在 read_state_enabled 开启时生效；留空/文件不存在/内容为空＝读不到（限频 WARN）。",
+    "default": ""
+  },
+  "read_state_conversation": {
+    "description": "对账的会话 ID（H14，可留空）",
+    "type": "string",
+    "hint": "留空＝接口默认（主人私聊）；一般不用填。填错会话 ID＝接口返回 conversation_not_found，按读不到处理。",
+    "default": ""
+  },
+  "read_state_timeout_sec": {
+    "description": "阅读状态接口超时（秒，H14）",
+    "type": "int",
+    "hint": "请求本机接口最多等多久，实际夹在 0.5~30 秒之间。默认 3；设太大＝个人端卡住时拖慢这一轮心跳；设 0 或负数按默认 3。",
+    "default": 3
+  },
+  "read_state_nudge_min": {
+    "description": "未读轻提示阈值（分钟，H14，0=关）",
+    "type": "int",
+    "hint": "默认 0＝关（提示词不多任何话）。设成如 30：只有个人端在线且有可靠已读记录、未读数>0、最新未读已等满这么多分钟，才在提示词末尾加一句轻提示（只陈述事实，不催她、不代表没看见）。仅在 read_state_enabled 开启时生效；设太小＝几乎每轮都提示。",
+    "default": 0
+  },
   "context_char_cap": {
     "description": "上下文总量上限（字符）",
     "type": "int",

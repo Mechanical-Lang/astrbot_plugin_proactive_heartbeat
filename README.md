@@ -46,7 +46,7 @@
 2. 面板 → 插件 → 重载
 3. 在插件配置里至少设置 **目标会话**（`target_sessions`）或打开 `auto_discover_targets`
 
-要求 AstrBot `>= 4.30.0`（用到了 4.30 才有的 `AgentWakeupEvent`/`astr_agent_runtime`）；`status_monitor` 插件可选，装了才会带「当前状态」。
+要求 AstrBot `>= 4.30.0`（用到了 4.30 才有的 `AgentWakeupEvent`/`astr_agent_runtime`）；`status_monitor` 插件可选，装了才会带「当前状态」。本机个人消息端的只读阅读状态接口也可选接入（`read_state_enabled`，默认关；关着时不发请求、不改变上下文与提示词）。
 
 ---
 
@@ -75,6 +75,8 @@
 | `target_sessions` | `[]` | 目标会话 umo，如 `cat_bot:FriendMessage:123456789`；留空配合自动发现 |
 | `auto_discover_targets` | true | 从记忆库/最近会话自动发现私聊目标 |
 | `include_status` | true | 是否带 `status_monitor` 的当前状态 |
+| `read_state_enabled` | false | 是否向本机个人消息端只读接口问一次主人的阅读/未读状态（仅主人私聊；离线/无已读记录/失败一律「读不到，不作数」，未读不代表没看见） |
+| `read_state_nudge_min` | 0 | 未读轻提示阈值（分钟）；0 = 关，只在「在线+有可靠已读+未读≥阈值」时于提示词末尾加一句轻提示 |
 | `prompt_template` | 内置模板 | 发给模型的提示词；清空 = 回到内置模板 |
 | `silence_mark` | `<沉默>` | 沉默标记，只输出它就不发消息 |
 | `history_mark` | `[心跳主动]` | 写进会话历史的标记 |

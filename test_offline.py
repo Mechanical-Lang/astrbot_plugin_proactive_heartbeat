@@ -1029,6 +1029,354 @@ async def main():
     finally:
         mod.build_main_agent = _real_build2
 
+    # ---------- 13. ★ H14 个人消息端阅读状态 ----------
+    print("\n== 13. ★ H14 个人消息端阅读状态 ==")
+    _rs_defaults = {
+        "read_state_enabled": False,
+        "read_state_url": "http://127.0.0.1:6200/api/ai/read-state",
+        "read_state_token_file": "",
+        "read_state_conversation": "",
+        "read_state_timeout_sec": 3,
+        "read_state_nudge_min": 0,
+    }
+    for _k, _v in _rs_defaults.items():
+        _e = _schema.get(_k, {})
+        check(f"★ H14 schema 含 {_k} 且默认值 = {_v!r}",
+              _k in _schema and _e.get("default") == _v,
+              f"实际 {_e.get('default')!r}")
+        check(f"★ H14 {_k} description/hint 都写了",
+              bool(str(_e.get("description", "")).strip())
+              and bool(str(_e.get("hint", "")).strip()))
+    check("★ H14 schema 默认地址与 main.py 常量一致",
+          mod.READ_STATE_DEFAULT_URL == _rs_defaults["read_state_url"])
+    check("★ H14 新功能默认关（read_state_enabled default=false）",
+          _schema.get("read_state_enabled", {}).get("default") is False)
+
+    # URL 组装
+    check("H14 URL：conversation 留空 = 原地址",
+          mod._build_read_state_url(mod.READ_STATE_DEFAULT_URL, "") == mod.READ_STATE_DEFAULT_URL)
+    check("H14 URL：带 conversation 走 query",
+          mod._build_read_state_url(mod.READ_STATE_DEFAULT_URL, "p_123456789")
+          == mod.READ_STATE_DEFAULT_URL + "?conversation=p_123456789")
+
+    _rs_token = "tok_secret_H14_ABC123"
+    _rs_tokf = os.path.join(_RUN_DIR, "ai-read-token.txt")
+    with open(_rs_tokf, "w", encoding="utf-8") as f:
+        f.write("  " + _rs_token + "\n")
+
+    class _FakeLogger:
+        def __init__(self):
+            self.warnings = []
+            self.infos = []
+
+        def warning(self, m):
+            self.warnings.append(str(m))
+
+        def info(self, m):
+            self.infos.append(str(m))
+
+        def debug(self, m):
+            pass
+
+        def error(self, m):
+            self.infos.append("ERR:" + str(m))
+
+    _fake_log = _FakeLogger()
+    _real_logger = mod.logger
+    mod.logger = _fake_log
+    _calls = []
+    _next = {"fn": None}
+
+    def _fake_http(url, token, timeout=3.0):
+        _calls.append((url, token, timeout))
+        fn = _next["fn"]
+        if fn is None:
+            raise RuntimeError("no stub")
+        return fn(url, token, timeout)
+
+    _real_http = mod._http_get_read_state
+    mod._http_get_read_state = _fake_http
+    try:
+        UMO_OWNER = "cat_bot:FriendMessage:123456789"
+        _now_ms = lambda: int(time.time() * 1000)
+
+        def _mk_rs(**kw):
+            d = {
+                "ok": True, "conversationId": "p_123456789", "lastBotSeq": 10,
+                "lastBotMessageId": "m_x", "lastBotAt": _now_ms() - 60000,
+                "lastSeq": 10, "lastReadSeq": 10, "lastReadAt": _now_ms(),
+                "unreadCount": 0, "unreadSinceSec": 0, "clients": 1,
+                "personalActive": True, "typing": False,
+            }
+            d.update(kw)
+            return d
+
+        def _const(d):
+            def _f(url, token, timeout=3.0):
+                return json.loads(json.dumps(d))
+            return _f
+
+        def _mk_plugin(**over):
+            base = {
+                "qq": "123456789",
+                "include_status": False,
+                "read_state_enabled": True,
+                "read_state_url": mod.READ_STATE_DEFAULT_URL,
+                "read_state_token_file": _rs_tokf,
+                "read_state_conversation": "",
+                "read_state_timeout_sec": 3,
+                "read_state_nudge_min": 0,
+                "memory_data_dir": os.path.join(_RUN_DIR, "nodb"),
+            }
+            base.update(over)
+            return mod.ProactiveHeartbeat(FakeContext(), base)
+
+        # 13.1 默认关：不碰网络、上下文/提示词与改造前一致
+        _calls.clear()
+        _next["fn"] = _const(_mk_rs(unreadCount=9, unreadSinceSec=9999))
+        p_off = _mk_plugin(read_state_enabled=False, read_state_nudge_min=30)
+        t_off = await p_off._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        pr_off = p_off._build_prompt(t_off, umo=UMO_OWNER, now_ts=time.time())
+        check("★ H14 开关关：不请求接口", _calls == [], f"{len(_calls)} 次")
+        check("★ H14 开关关：上下文不加阅读状态节", mod.READ_STATE_TITLE not in t_off)
+        check("★ H14 开关关：提示词不加轻提示", "顺带一提" not in pr_off)
+
+        # 13.2 非主人会话不拉
+        _calls.clear()
+        p_o = _mk_plugin(read_state_nudge_min=30)
+        t_grp = await p_o._gather(umo="cat_bot:GroupMessage:123456789", qq="123456789",
+                                  now_ts=time.time())
+        t_oth = await p_o._gather(umo="cat_bot:FriendMessage:999999999", qq="123456789",
+                                  now_ts=time.time())
+        check("★ H14 群聊不拉、不加节", _calls == [] and mod.READ_STATE_TITLE not in t_grp)
+        check("★ H14 别人的私聊不拉、不加节", _calls == [] and mod.READ_STATE_TITLE not in t_oth)
+        check("★ H14 非主人会话：提示词也不带轻提示",
+              "顺带一提" not in p_o._build_prompt(t_oth, umo="cat_bot:FriendMessage:999999999",
+                                                 now_ts=time.time()))
+
+        # 13.3 在线 + 未读
+        _calls.clear()
+        _next["fn"] = _const(_mk_rs(unreadCount=3, unreadSinceSec=1800,
+                                    lastReadAt=_now_ms() - 3600 * 1000))
+        p = _mk_plugin()
+        now = time.time()
+        t_unread = await p._gather(umo=UMO_OWNER, qq="123456789", now_ts=now)
+        check("★ H14 在线+未读：上下文出现阅读状态节", mod.READ_STATE_TITLE in t_unread)
+        check("★ H14 在线+未读：写明 3 条未读与等待 30 分钟",
+              "3 条未读" in t_unread and "30 分钟" in t_unread, t_unread[-260:])
+        check("★ H14 语义红线：写明未读不代表没看见",
+              "不代表没看见" in t_unread and "别据此质问" in t_unread)
+        check("★ H14 请求带 Bearer 口令头", _calls and _calls[-1][1] == _rs_token)
+        check("★ H14 上下文里不出现口令", _rs_token not in t_unread)
+
+        # 13.4 在线 + 已读 + typing
+        _next["fn"] = _const(_mk_rs(unreadCount=0, typing=True))
+        t_read = await p._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 在线+已读：写明已读到最后一条", "已读到最后一条" in t_read, t_read[-220:])
+        check("★ H14 typing=true：写明正在个人端输入", "正在个人消息端输入" in t_read)
+
+        # 13.5 离线 / lastReadAt=null → 读不到、不作数
+        _next["fn"] = _const(_mk_rs(clients=0, personalActive=False, unreadCount=5,
+                                    unreadSinceSec=9000))
+        t_offline = await p._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 离线：写明离线且不作数",
+              "离线" in t_offline and "不作数" in t_offline, t_offline[-200:])
+        check("★ H14 离线：不报未读条数（不当作可靠信息）", "5 条未读" not in t_offline)
+
+        _next["fn"] = _const(_mk_rs(lastReadAt=None, unreadCount=0))
+        t_null = await p._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 lastReadAt=null：写明没有可靠已读记录且不作数",
+              "没有可靠的已读记录" in t_null and "不作数" in t_null, t_null[-200:])
+
+        _next["fn"] = _const(_mk_rs(clients=0, personalActive=False, lastReadAt=_now_ms()))
+        t_off2 = await p._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 离线但曾有已读记录：仍按读不到处理", "离线" in t_off2)
+
+        # 13.6 请求失败 + 限频 WARN + 口令不落日志 + 恢复 info
+        _fake_log.warnings.clear()
+        _fake_log.infos.clear()
+        _calls.clear()
+        p_fail = _mk_plugin()
+
+        def _boom(url, token, timeout=3.0):
+            raise RuntimeError("connect refused; Authorization: Bearer " + token)
+
+        _next["fn"] = _boom
+        t_fail = await p_fail._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 请求失败：上下文写没读到/不作数",
+              "这次没读到" in t_fail and "不作数" in t_fail)
+        check("★ H14 请求失败：打一条 WARN", len(_fake_log.warnings) == 1,
+              str(_fake_log.warnings)[:160])
+        check("★ H14 失败 WARN 不带口令",
+              all(_rs_token not in w for w in _fake_log.warnings))
+        await p_fail._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        await p_fail._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 持久失败限频：10 分钟内仍只 1 条 WARN",
+              len(_fake_log.warnings) == 1, f"{len(_fake_log.warnings)} 条")
+        p_fail._rs_last_warn_ts = time.time() - mod.READ_STATE_WARN_INTERVAL_SEC - 1
+        await p_fail._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 超过限频窗口再报一条并带折叠次数",
+              len(_fake_log.warnings) == 2 and "另有 2 次" in _fake_log.warnings[-1],
+              str(_fake_log.warnings[-1:]))
+        _next["fn"] = _const(_mk_rs(unreadCount=0))
+        t_rec = await p_fail._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 恢复后记一条 info",
+              any("恢复正常" in m for m in _fake_log.infos), str(_fake_log.infos))
+        check("★ H14 恢复后上下文恢复为已读", "已读到最后一条" in t_rec)
+        check("★ H14 全部日志里都不出现口令",
+              all(_rs_token not in m for m in _fake_log.warnings + _fake_log.infos))
+
+        # 13.7 token 文件缺失 / 地址为空：不请求、也不崩
+        _fake_log.warnings.clear()
+        _calls.clear()
+        p_notok = _mk_plugin(read_state_token_file="")
+        t_notok = await p_notok._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 口令文件未配：不请求且写不作数",
+              _calls == [] and "这次没读到" in t_notok and "不作数" in t_notok)
+        p_nourl = _mk_plugin(read_state_url="")
+        t_nourl = await p_nourl._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 地址为空：不请求且写不作数", _calls == [] and "不作数" in t_nourl)
+
+        # 13.8 超时夹取 + conversation 透传
+        _calls.clear()
+        _next["fn"] = _const(_mk_rs())
+        p_to = _mk_plugin(read_state_timeout_sec=0)
+        await p_to._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        p_to2 = _mk_plugin(read_state_timeout_sec=100)
+        await p_to2._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        p_to3 = _mk_plugin(read_state_timeout_sec=7)
+        await p_to3._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 超时夹在 0.5~30 秒",
+              [c[2] for c in _calls] == [3.0, 30.0, 7.0], str([c[2] for c in _calls]))
+        _calls.clear()
+        p_def = _mk_plugin()
+        await p_def._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        p_conv = _mk_plugin(read_state_conversation="p_123456789")
+        await p_conv._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 conversation 留空用原地址",
+              bool(_calls) and _calls[0][0] == mod.READ_STATE_DEFAULT_URL,
+              str(_calls[0][0] if _calls else None))
+        check("★ H14 conversation 拼进 query",
+              len(_calls) > 1 and _calls[-1][0].endswith("?conversation=p_123456789"),
+              str(_calls[-1][0] if _calls else None))
+
+        # 13.9 轻提示（nudge）
+        _next["fn"] = _const(_mk_rs(unreadCount=3, unreadSinceSec=1800,
+                                    lastReadAt=_now_ms() - 3600 * 1000))
+        p_n0 = _mk_plugin(read_state_nudge_min=0)
+        t_n0 = await p_n0._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        pr_n0 = p_n0._build_prompt(t_n0, umo=UMO_OWNER, now_ts=time.time())
+        check("★ H14 轻提示默认关（nudge_min=0）：不加", "顺带一提" not in pr_n0)
+
+        p_n = _mk_plugin(read_state_nudge_min=30)
+        t_n = await p_n._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        pr_n = p_n._build_prompt(t_n, umo=UMO_OWNER, now_ts=time.time())
+        check("★ H14 轻提示命中：提示词末尾出现",
+              "顺带一提" in pr_n and "3 条" in pr_n and "30 分钟" in pr_n, pr_n[-200:])
+        check("★ H14 轻提示在末尾（上下文之后）", pr_n.rstrip().endswith("）"))
+        check("★ H14 上下文本身不重复写轻提示", "顺带一提" not in t_n)
+        check("★ H14 轻提示带语义红线", "不代表她没看见" in pr_n)
+        check("★ H14 轻提示：换会话不套用缓存",
+              "顺带一提" not in p_n._build_prompt(t_n, umo="cat_bot:FriendMessage:999",
+                                                 now_ts=time.time()))
+        p_n._last_read_state["ts"] -= 1000
+        check("★ H14 轻提示：缓存过期就不加",
+              "顺带一提" not in p_n._build_prompt(t_n, umo=UMO_OWNER, now_ts=time.time()))
+
+        _next["fn"] = _const(_mk_rs(unreadCount=3, unreadSinceSec=600))
+        p_n2 = _mk_plugin(read_state_nudge_min=30)
+        t_n2 = await p_n2._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 轻提示：未等满阈值不加",
+              "顺带一提" not in p_n2._build_prompt(t_n2, umo=UMO_OWNER, now_ts=time.time()))
+        _next["fn"] = _const(_mk_rs(unreadCount=0))
+        p_n3 = _mk_plugin(read_state_nudge_min=0)
+        await p_n3._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 轻提示：无未读不加", mod._read_state_nudge_line(_mk_rs(), 30) == "")
+        _next["fn"] = _const(_mk_rs(clients=0, personalActive=False, unreadCount=3,
+                                    unreadSinceSec=9000))
+        p_n4 = _mk_plugin(read_state_nudge_min=30)
+        t_n4 = await p_n4._gather(umo=UMO_OWNER, qq="123456789", now_ts=time.time())
+        check("★ H14 轻提示：离线不加",
+              "顺带一提" not in p_n4._build_prompt(t_n4, umo=UMO_OWNER, now_ts=time.time()))
+        check("★ H14 轻提示：lastReadAt=null 不加",
+              mod._read_state_nudge_line(_mk_rs(lastReadAt=None, unreadCount=3,
+                                                unreadSinceSec=9000), 30, time.time()) == "")
+
+        # 13.10 真实本机 HTTP（只打 127.0.0.1 临时端口，不碰线上 6200）
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        _seen_auth = []
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                _seen_auth.append((self.path, self.headers.get("Authorization")))
+                if self.path.startswith("/ok"):
+                    body = json.dumps({
+                        "ok": True, "clients": 1, "personalActive": True,
+                        "lastReadAt": 1700000000000, "unreadCount": 2,
+                        "unreadSinceSec": 120, "typing": False,
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/notok"):
+                    body = json.dumps({"ok": False}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        _srv = HTTPServer(("127.0.0.1", 0), _H)
+        _port = _srv.server_address[1]
+        _th = threading.Thread(target=_srv.serve_forever, daemon=True)
+        _th.start()
+        try:
+            _d = _real_http(f"http://127.0.0.1:{_port}/ok", "tok-real", 2.0)
+            check("★ H14 真实 HTTP：解析 JSON", _d.get("unreadCount") == 2, repr(_d))
+            check("★ H14 真实 HTTP：带 Bearer 口令头",
+                  bool(_seen_auth) and _seen_auth[-1][1] == "Bearer tok-real",
+                  repr(_seen_auth))
+            _e401 = None
+            try:
+                _real_http(f"http://127.0.0.1:{_port}/bad", "tok-real", 2.0)
+            except Exception as e:
+                _e401 = e
+            check("★ H14 真实 HTTP：401 抛异常", _e401 is not None,
+                  type(_e401).__name__ if _e401 else "未抛")
+            check("★ H14 真实 HTTP：异常文本不含口令",
+                  _e401 is not None and "tok-real" not in str(_e401),
+                  str(_e401)[:80] if _e401 else "")
+            _enotok = None
+            try:
+                _real_http(f"http://127.0.0.1:{_port}/notok", "tok-real", 2.0)
+            except Exception as e:
+                _enotok = e
+            check("★ H14 真实 HTTP：ok!=true 抛错", isinstance(_enotok, ValueError),
+                  type(_enotok).__name__ if _enotok else "未抛")
+        finally:
+            _srv.shutdown()
+            _srv.server_close()
+        _escheme = None
+        try:
+            _real_http("file:///etc/passwd", "x", 1.0)
+        except Exception as e:
+            _escheme = e
+        check("★ H14 非 http/https 地址直接拒绝", isinstance(_escheme, ValueError),
+              type(_escheme).__name__ if _escheme else "未抛")
+    finally:
+        mod._http_get_read_state = _real_http
+        mod.logger = _real_logger
+
     print(f"\n{'='*60}")
     print(f"{len(PASS)}/{len(PASS)+len(FAIL)} 项通过")
     if FAIL:

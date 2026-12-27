@@ -33,6 +33,9 @@ import random
 import re
 import sqlite3
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 from astrbot.api import logger
@@ -368,6 +371,141 @@ def _human_gap(seconds: float) -> str:
     return f"{s / 86400:.1f} 天"
 
 
+# ============================ 阅读状态（H14，个人消息端只读接口） ============================
+# 契约见对外接口文档「个人消息端」§3.7（仓库里不写本机路径，这里只记要点）：
+#   GET /api/ai/read-state?conversation=p_<主人的QQ号>   Authorization: Bearer <口令>
+# 语义红线：QQ/OneBot 没有已读回执。「未读」只说明她没在**个人消息端**读，不代表没看见
+# （完全可能正在 QQ / 手机上看了）。个人端离线、lastReadAt=null、请求失败时一律按「不知道」处理。
+READ_STATE_DEFAULT_URL = "http://127.0.0.1:6200/api/ai/read-state"
+READ_STATE_TITLE = "【你的个人消息端阅读状态】"
+READ_STATE_WARN_INTERVAL_SEC = 600.0  # 持久失败时限频 WARN：10 分钟最多一条
+READ_STATE_CACHE_TTL_SEC = 120.0  # _gather 到 _build_prompt 之间复用同一份结果的最长时间
+
+
+def _build_read_state_url(base_url: str, conversation: str = "") -> str:
+    """拼只读接口 URL；conversation 留空 = 用接口默认（主人私聊）。"""
+    base = str(base_url or "").strip()
+    if not base:
+        return ""
+    conv = str(conversation or "").strip()
+    if not conv:
+        return base
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}{urllib.parse.urlencode({'conversation': conv})}"
+
+
+def _http_get_read_state(url: str, token: str, timeout: float = 3.0) -> dict:
+    """同步 GET 个人消息端只读接口并解析 JSON。失败抛异常（异常文本里不出现 token）。"""
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise ValueError("只支持 http/https 地址")
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    data = json.loads(raw.decode("utf-8", errors="replace"))
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        raise ValueError("接口返回 ok!=true")
+    return data
+
+
+def _read_state_online(data) -> bool:
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return False
+    try:
+        clients = int(data.get("clients") or 0)
+    except Exception:
+        clients = 0
+    return bool(data.get("personalActive")) or clients > 0
+
+
+def _read_state_is_reliable(data) -> bool:
+    """读数是否「有信息」：在线（有连接或 personalActive）且有可靠已读记录。"""
+    return _read_state_online(data) and data.get("lastReadAt") is not None
+
+
+def _fmt_read_state_block(data, now_ts: float) -> str:
+    """把接口响应格式化成上下文里的一节。任何不可靠情形都明说「读不到，不作数」。"""
+    lines = [READ_STATE_TITLE]
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        lines.append("- 这次没读到（接口没响应/配置不全），按「不知道」处理，不作数")
+        return "\n".join(lines)
+    if not _read_state_online(data):
+        lines.append("- 她那边个人消息端没开着（离线），读不到她的阅读状态，不作数")
+        return "\n".join(lines)
+    last_read_at = data.get("lastReadAt")
+    if last_read_at is None:
+        lines.append(
+            "- 个人消息端在线，但没有可靠的已读记录（历史消息没标过已读），读不到，不作数"
+        )
+        return "\n".join(lines)
+    try:
+        clients = int(data.get("clients") or 0)
+    except Exception:
+        clients = 0
+    try:
+        unread = max(0, int(data.get("unreadCount") or 0))
+    except Exception:
+        unread = 0
+    try:
+        unread_sec = max(0.0, float(data.get("unreadSinceSec") or 0))
+    except Exception:
+        unread_sec = 0.0
+    try:
+        read_ts = float(last_read_at) / 1000.0
+    except Exception:
+        read_ts = 0.0
+    lines.append(
+        f"- 她那边个人消息端在线（{clients} 个连接）"
+        if clients > 0
+        else "- 她那边个人消息端在线"
+    )
+    if unread > 0:
+        lines.append(
+            f"- 没在个人消息端读：你发过的消息有 {unread} 条未读，"
+            f"最新一条已等了 {_human_gap(unread_sec)}"
+        )
+    else:
+        lines.append(
+            f"- 已读到最后一条（最近读完 {_hhmm(read_ts)}，"
+            f"{_human_gap(max(0.0, float(now_ts or 0) - read_ts))}前）"
+        )
+    if bool(data.get("typing")):
+        lines.append("- 她正在个人消息端输入…")
+    lines.append(
+        "- 注意：未读只说明她没在个人消息端看，不代表没看见（可能用 QQ 看了）；"
+        "别据此质问，也别当成被晾着的证据"
+    )
+    return "\n".join(lines)
+
+
+def _read_state_nudge_line(data, nudge_min: int, now_ts: float = 0.0) -> str:
+    """轻提示：仅「在线+有可靠已读记录+unreadCount>0+等待分钟数≥阈值」才给，其余一律空串。"""
+    try:
+        m = int(nudge_min or 0)
+    except Exception:
+        m = 0
+    if m <= 0 or not _read_state_is_reliable(data):
+        return ""
+    try:
+        unread = max(0, int(data.get("unreadCount") or 0))
+        unread_sec = max(0.0, float(data.get("unreadSinceSec") or 0))
+    except Exception:
+        return ""
+    if unread <= 0 or unread_sec < m * 60:
+        return ""
+    return (
+        f"（顺带一提：她那边个人消息端开着，你发过的消息还有 {unread} 条没在那边读，"
+        f"已经等了 {_human_gap(unread_sec)}。这只是个事实，不代表她没看见；"
+        f"想不想开口仍然由你自己决定。）"
+    )
+
+
 def _in_quiet(now: datetime, spec: str) -> bool:
     """quiet_hours 形如 "23:00-07:00"，支持跨天。空串=不设。"""
     spec = (spec or "").strip()
@@ -415,6 +553,12 @@ class ProactiveHeartbeat(Star):
         # 把"被封"状态持久化反而会让它在通道已恢复时还哑着。
         self._send_fail_counts: dict[str, int] = {}
         self._blocked_platforms: set[str] = set()
+
+        # H14 阅读状态：最近一次拉取结果（给 _build_prompt 拼轻提示用）+ 限频 WARN 状态
+        self._last_read_state: dict | None = None
+        self._rs_last_warn_ts: float = 0.0
+        self._rs_warn_suppressed: int = 0
+        self._rs_failed_before: bool = False
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -528,6 +672,103 @@ class ProactiveHeartbeat(Star):
                 os.getcwd(), "data", "plugin_data", "astrbot_plugin_persona_memory"
             )
         return os.path.join(base, "memory.db")
+
+    # ------------------------------------------------------------------ 阅读状态（H14）
+
+    def _read_state_enabled(self) -> bool:
+        return bool(self._g("read_state_enabled", False))
+
+    def _is_owner_private(self, umo: str) -> bool:
+        """只对「主人私聊」拉个人端阅读状态；群聊/别人会话/其他平台都不拉。"""
+        u = str(umo or "").strip()
+        if "FriendMessage" not in u:
+            return False
+        owner = str(self._g("qq", "") or "").strip()
+        if not owner:
+            parts = u.split(":")
+            if len(parts) < 3 or not parts[-1].isdigit():
+                return False
+            owner = parts[-1]
+        return u.rsplit(":", 1)[-1] == owner
+
+    def _rs_warn(self, msg: str, token: str = "") -> None:
+        """限频 WARN：持久失败 10 分钟最多打一条；token 永不进日志。"""
+        self._rs_failed_before = True
+        now = time.time()
+        if now - self._rs_last_warn_ts < READ_STATE_WARN_INTERVAL_SEC:
+            self._rs_warn_suppressed += 1
+            return
+        extra = ""
+        if self._rs_warn_suppressed:
+            extra = f"（期间另有 {self._rs_warn_suppressed} 次同类失败未重复打印）"
+            self._rs_warn_suppressed = 0
+        text = str(msg)
+        if token:
+            text = text.replace(token, "***")
+            text = text.replace(urllib.parse.quote(token, safe=""), "***")
+        self._rs_last_warn_ts = now
+        try:
+            logger.warning(f"[{PLUGIN_NAME}] 个人端阅读状态读取失败：{text}{extra}")
+        except Exception:
+            pass
+
+    async def _read_state_section(self, umo: str, now_ts: float) -> tuple[str, dict | None]:
+        """拉一次个人端阅读状态并格式化成上下文一节。返回 (节文本, 原始 data 或 None)。"""
+        if not self._read_state_enabled():
+            return "", None
+        base = str(self._g("read_state_url", READ_STATE_DEFAULT_URL) or "").strip()
+        url = _build_read_state_url(base, str(self._g("read_state_conversation", "") or ""))
+        if not url:
+            self._rs_warn("read_state_url 为空")
+            return _fmt_read_state_block(None, now_ts), None
+        token_file = str(self._g("read_state_token_file", "") or "").strip()
+        token = ""
+        if not token_file:
+            self._rs_warn("read_state_token_file 未配置")
+        else:
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    token = f.read().strip()
+                if not token:
+                    self._rs_warn("token 文件为空")
+            except OSError as e:
+                self._rs_warn(f"读 token 文件失败：{type(e).__name__}: {e}")
+        if not token:
+            return _fmt_read_state_block(None, now_ts), None
+        try:
+            timeout = float(self._g("read_state_timeout_sec", 3) or 3)
+        except Exception:
+            timeout = 3.0
+        timeout = max(0.5, min(30.0, timeout))
+        try:
+            data = await asyncio.to_thread(_http_get_read_state, url, token, timeout)
+        except Exception as e:
+            self._rs_warn(f"{type(e).__name__}: {e}", token)
+            return _fmt_read_state_block(None, now_ts), None
+        if self._rs_failed_before:
+            self._rs_failed_before = False
+            self._rs_warn_suppressed = 0
+            try:
+                logger.info(f"[{PLUGIN_NAME}] 个人端阅读状态读取恢复正常")
+            except Exception:
+                pass
+        return _fmt_read_state_block(data, now_ts), data
+
+    def _read_state_nudge(self, umo: str) -> str:
+        """提示词末尾的轻提示（H14 可选）：只在刚拉过、够新、够了阈值时给。"""
+        try:
+            nudge_min = int(self._g("read_state_nudge_min", 0) or 0)
+        except Exception:
+            nudge_min = 0
+        if nudge_min <= 0:
+            return ""
+        st = self._last_read_state
+        if not isinstance(st, dict) or st.get("umo") != str(umo or ""):
+            return ""
+        now = time.time()
+        if now - float(st.get("ts") or 0.0) > READ_STATE_CACHE_TTL_SEC:
+            return ""
+        return _read_state_nudge_line(st.get("data"), nudge_min, now)
 
     # ------------------------------------------------------------------ 心跳主循环
 
@@ -682,6 +923,7 @@ class ProactiveHeartbeat(Star):
         记忆注入由 persona_memory 在正常对话轮里做，不归本插件。
         """
         parts: list[str] = []
+        self._last_read_state = None
 
         now_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M")
         last_user_ts = self._last_user_ts(qq)
@@ -700,6 +942,30 @@ class ProactiveHeartbeat(Star):
                 parts.append("【你正在干什么】（来自状态监控）\n" + status)
             else:
                 parts.append("【你正在干什么】\n- （没读到状态：状态监控没开、游戏端失联，或当前窗口都在跳过名单里）")
+
+        # 阅读状态（H14）：仅「开关打开 + 主人私聊」才拉；其余情况不碰网络、上下文与改造前一致。
+        if self._read_state_enabled() and self._is_owner_private(umo):
+            rs_text, rs_data = await self._read_state_section(umo, now_ts)
+            if rs_text:
+                parts.append(rs_text)
+            self._last_read_state = {
+                "umo": str(umo or ""),
+                "ts": time.time(),
+                "data": rs_data,
+            }
+            try:
+                if rs_data:
+                    logger.info(
+                        f"[{PLUGIN_NAME}] 阅读状态：online={_read_state_online(rs_data)} "
+                        f"unread={rs_data.get('unreadCount')} "
+                        f"unreadFor={rs_data.get('unreadSinceSec')}s "
+                        f"typing={bool(rs_data.get('typing'))} "
+                        f"lastReadAt={'null' if rs_data.get('lastReadAt') is None else 'ok'}"
+                    )
+                else:
+                    logger.info(f"[{PLUGIN_NAME}] 阅读状态：这轮没读到（失败原因已按限频 WARN 记录）")
+            except Exception:
+                pass
 
         # 长期记忆**不带**（DESIGN D9）。
         # 接上原会话后她看到的就是你们真实的对话，再叠画像+压缩记忆属于重复携带，
@@ -998,6 +1264,14 @@ class ProactiveHeartbeat(Star):
         # 自定义模板若已用过该占位符就不再重复追加。
         if soften and "{soften_note}" not in tpl:
             out = out.rstrip() + "\n\n" + soften
+        # 阅读状态轻提示（H14，可选）：只有 nudge_min>0 且「在线+未读+等待≥阈值」才追加；
+        # 关着 / 不满足条件时一个字都不加（与改造前完全一致）。
+        try:
+            nudge = self._read_state_nudge(umo)
+        except Exception:
+            nudge = ""
+        if nudge:
+            out = out.rstrip() + "\n\n" + nudge
         return out
 
     async def _ask_pipeline(self, prompt: str, umo: str, history: list[dict] | None,
@@ -2055,6 +2329,12 @@ class ProactiveHeartbeat(Star):
                 f"会话历史: {hist} 条" if hist >= 0 else "会话历史: 读不到",
                 "本轮会带上给模型的历史: " + hist_brief,
                 f"状态: {status_text if status_text else '读不到 — ' + why}",
+                "个人端阅读状态: "
+                + (
+                    f"开（nudge_min={self._g('read_state_nudge_min', 0)}）"
+                    if self._read_state_enabled()
+                    else "关（read_state_enabled=false）"
+                ),
             ]
             yield event.plain_result("\n".join(lines))
         else:
