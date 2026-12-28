@@ -89,8 +89,8 @@
   "min_gap_after_user_min": {
     "description": "你说话后的静默门槛（分钟）",
     "type": "int",
-    "hint": "你刚说过话的这段时间内不主动开口，避免插到真实对话中间。默认 25。",
-    "default": 25
+    "hint": "你刚说过话的这段时间内不主动开口，避免插到真实对话中间。默认 45（M125 起由 25 收紧）。",
+    "default": 45
   },
   "include_status": {
     "description": "带上当前状态",
@@ -228,8 +228,8 @@
   "startup_delay_sec": {
     "description": "启动后延迟（秒）",
     "type": "int",
-    "hint": "启动后等这么久再开始第一轮心跳，避开初始化。默认 60。",
-    "default": 60
+    "hint": "启动后等这么久再开始第一轮心跳，避开初始化。默认 180（M125 起由 60 收紧）。",
+    "default": 180
   },
   "between_sessions_sec": {
     "description": "会话间隔（秒）",

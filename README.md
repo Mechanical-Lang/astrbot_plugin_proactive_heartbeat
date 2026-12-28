@@ -71,7 +71,8 @@
 | `heartbeat_interval_min` | 20 | 固定间隔 |
 | `jitter_sec` | 120 | 每轮额外随机抖动，避免准点 |
 | `quiet_hours` | `02:00-08:00` | 免打扰时段，支持跨天；留空 = 不限制 |
-| `min_gap_after_user_min` | 25 | 你刚说过话就不插嘴 |
+| `min_gap_after_user_min` | 45 | 你刚说过话就不插嘴（M125 起由 25 收紧） |
+| `startup_delay_sec` | 180 | 启动后延迟多少秒才开始第一轮心跳（M125 起由 60 收紧） |
 | `target_sessions` | `[]` | 目标会话 umo，如 `cat_bot:FriendMessage:123456789`；留空配合自动发现 |
 | `auto_discover_targets` | true | 从记忆库/最近会话自动发现私聊目标 |
 | `include_status` | true | 是否带 `status_monitor` 的当前状态 |

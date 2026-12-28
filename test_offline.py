@@ -1377,6 +1377,159 @@ async def main():
         mod._http_get_read_state = _real_http
         mod.logger = _real_logger
 
+    # ---------- 14. ★ M125 心跳与用户消息并发撞车（方案 B 加固） ----------
+    print("\n== 14. ★ M125 心跳与用户消息并发撞车加固 ==")
+
+    class ConversationConflictError(RuntimeError):
+        pass
+
+    check("★ M125 认得 ConversationConflictError",
+          mod._is_conversation_conflict(
+              ConversationConflictError("Conversation changed while preparing the request")
+          ) is True)
+    check("★ M125 按文本也认得同款冲突",
+          mod._is_conversation_conflict(
+              RuntimeError("Conversation changed while preparing the request")
+          ) is True)
+    check("★ M125 普通异常不当冲突",
+          mod._is_conversation_conflict(RuntimeError("boom")) is False)
+
+    # schema 默认收紧
+    check("★ M125 min_gap_after_user_min schema 默认 45",
+          _schema.get("min_gap_after_user_min", {}).get("default") == 45,
+          f"实际 {_schema.get('min_gap_after_user_min', {}).get('default')!r}")
+    check("★ M125 startup_delay_sec schema 默认 180",
+          _schema.get("startup_delay_sec", {}).get("default") == 180,
+          f"实际 {_schema.get('startup_delay_sec', {}).get('default')!r}")
+
+    p_m = mod.ProactiveHeartbeat(FakeContext(), {"qq": "123456789"})
+    _ts_m = {"v": 1000.0}
+    p_m._last_user_ts = lambda qq: _ts_m["v"]
+    check("★ M125 _user_spoke_since：之后没说话 = False",
+          p_m._user_spoke_since("123456789", 1000.0) is False)
+    check("★ M125 _user_spoke_since：之后说话了 = True",
+          p_m._user_spoke_since("123456789", 999.0) is True)
+    _orig_lu_m = p_m._last_user_ts
+    p_m._last_user_ts = lambda qq: (_ for _ in ()).throw(RuntimeError("db down"))
+    check("★ M125 _user_spoke_since：读库异常按没说过",
+          p_m._user_spoke_since("123456789", 1.0) is False)
+    p_m._last_user_ts = _orig_lu_m
+
+    # (a) 闸门通过后、组上下文期间你又说话 → 不调 _ask、不写状态
+    p_m._state_path = os.path.join(tempfile.mkdtemp(), "m125.json")
+    p_m.cfg.update({"target_sessions": [umo0], "quiet_hours": "",
+                    "min_gap_after_user_min": 45, "dry_run": False,
+                    "no_reply_decay_enabled": False})
+    _seq_m = {"n": 0}
+
+    def _seq_last(qq):
+        _seq_m["n"] += 1
+        # 前两次（闸门 ① + 准备前复查）还是很早；组完上下文那次返回“刚刚”
+        return 0.0 if _seq_m["n"] <= 2 else time.time() + 5.0
+
+    p_m._last_user_ts = _seq_last
+
+    async def _fake_gather(**kw):
+        return "ctx"
+
+    asked_m = {"n": 0}
+
+    async def _spy_ask_m(**kw):
+        asked_m["n"] += 1
+        return ("", False)
+
+    p_m._gather = _fake_gather
+    real_ask_m = p_m._ask
+    p_m._ask = _spy_ask_m
+    await p_m._beat_one(umo0, force=False)
+    p_m._ask = real_ask_m
+    check("★ M125 组上下文期间又说话 → 不调模型（_ask 0 次）",
+          asked_m["n"] == 0, f"实际调用 {asked_m['n']} 次")
+    check("★ M125 放弃时不写心跳状态", p_m._load_state() == {},
+          str(p_m._load_state()))
+
+    # (b) _ask 撞 ConversationConflictError → 返回 None，不走降级重问再发
+    p_c = mod.ProactiveHeartbeat(FakeContext(), {"qq": "123456789"})
+    called_legacy = {"n": 0}
+
+    async def _raise_conflict(*a, **kw):
+        raise ConversationConflictError("Conversation changed while preparing the request")
+
+    async def _spy_legacy(*a, **kw):
+        called_legacy["n"] += 1
+        return "降级文本"
+
+    p_c._ask_pipeline = _raise_conflict
+    p_c._ask_legacy = _spy_legacy
+    p_c._build_prompt = lambda *a, **kw: "旁白"
+    got_c = await p_c._ask(context_text="ctx", umo=umo0, now_ts=time.time())
+    check("★ M125 撞会话冲突 → _ask 返回 None（安静放弃）", got_c is None, repr(got_c))
+    check("★ M125 冲突后不走降级重问再发", called_legacy["n"] == 0,
+          f"legacy 调用 {called_legacy['n']} 次")
+
+    # (c) build_main_agent 抛冲突 → _ask_pipeline 返回 None（不抛给 _ask）
+    _real_build_m = mod.build_main_agent
+
+    async def _conflict_build(*, event, plugin_context, config, provider=None,
+                              req=None, apply_reset=True):
+        raise ConversationConflictError("Conversation changed while preparing the request")
+
+    mod.build_main_agent = _conflict_build
+    try:
+        p6 = mod.ProactiveHeartbeat(CtxSeeded(), {"qq": "123456789"})
+        p6._last_user_ts = lambda qq: 0.0
+        got6 = await p6._ask_pipeline("旁白", umo0, None,
+                                      now_ts=time.time(), force=False)
+    finally:
+        mod.build_main_agent = _real_build_m
+    check("★ M125 build 阶段撞冲突 → 返回 None（不发、不写）", got6 is None, repr(got6))
+
+    # (d) 模型思考期间你又说话 → 发送前放弃（不调用 send）
+    _real_build_m2 = mod.build_main_agent
+    _real_hook_m = mod.call_event_hook
+    spoke_m = {"during": False}
+
+    class _RunnerThink:
+        def __init__(self):
+            self._resp = type("R", (), {"completion_text": "过时的主动话"})()
+
+        async def step_until_done(self, n):
+            spoke_m["during"] = True
+            if False:
+                yield None
+
+        def get_final_llm_resp(self):
+            return self._resp
+
+    class _ResultThink:
+        def __init__(self, req):
+            self.provider_request = req
+            self.agent_runner = _RunnerThink()
+            self.reset_coro = None
+
+    async def _build_think(*, event, plugin_context, config, provider=None,
+                           req=None, apply_reset=True):
+        return _ResultThink(req)
+
+    async def _stub_hook_m(*a, **kw):
+        return False
+
+    mod.build_main_agent = _build_think
+    mod.call_event_hook = _stub_hook_m
+    try:
+        ctx_think = CtxNoPlatform(ok=True)
+        p7 = mod.ProactiveHeartbeat(ctx_think, {"qq": "123456789"})
+        p7._user_spoke_since = lambda qq, since: bool(spoke_m["during"])
+        got7 = await p7._ask_pipeline("旁白", umo0, None,
+                                      now_ts=time.time(), force=False)
+    finally:
+        mod.build_main_agent = _real_build_m2
+        mod.call_event_hook = _real_hook_m
+    check("★ M125 模型思考期间你说话了 → 不发（send 0 次）、返回 None",
+          got7 is None and len(ctx_think.sent) == 0,
+          f"got={got7!r} sent={len(ctx_think.sent)}")
+    check("★ M125 放弃时没写会话历史", ctx_think.conversation_manager.pairs == [],
+          f"pairs={len(ctx_think.conversation_manager.pairs)}")
     print(f"\n{'='*60}")
     print(f"{len(PASS)}/{len(PASS)+len(FAIL)} 项通过")
     if FAIL:

@@ -137,6 +137,20 @@ def is_proactive_event(event) -> bool:
     except Exception:
         return False
 
+def _is_conversation_conflict(exc: BaseException) -> bool:
+    """是不是 AstrBot 4.30 的会话乐观并发冲突（ConversationConflictError）。
+
+    M125：心跳与用户消息同时改写同一会话时，AstrBot 的 create_event_writer /
+    step 写入会抛 ConversationConflictError（"Conversation changed while preparing
+    the request"）。插件不 import 核心异常类（版本间位置可能变），按类名和文本认。
+    """
+    try:
+        if type(exc).__name__ == "ConversationConflictError":
+            return True
+        return "Conversation changed" in str(exc)
+    except Exception:
+        return False
+
 
 # ==============================================================================
 
@@ -774,7 +788,7 @@ class ProactiveHeartbeat(Star):
 
     async def _loop(self):
         # 启动后先等一会儿，别和 AstrBot 的初始化抢资源
-        await asyncio.sleep(float(self._g("startup_delay_sec", 60) or 60))
+        await asyncio.sleep(float(self._g("startup_delay_sec", 180) or 180))
         while not self._stopped:
             interval = self._interval_min()
             try:
@@ -835,7 +849,7 @@ class ProactiveHeartbeat(Star):
 
         # ① 你刚说过话就别插嘴（避免抢在真实对话中间）—— 手动触发时跳过
         last_user_ts = self._last_user_ts(qq)
-        gap_after_user = float(self._g("min_gap_after_user_min", 25) or 0) * 60
+        gap_after_user = float(self._g("min_gap_after_user_min", 45) or 0) * 60
         if not force and last_user_ts and gap_after_user > 0 and (now_ts - last_user_ts) < gap_after_user:
             logger.info(
                 f"[{PLUGIN_NAME}] {umo} 跳过：你 {_human_gap(now_ts - last_user_ts)}前刚说过话"
@@ -887,7 +901,21 @@ class ProactiveHeartbeat(Star):
             return
 
         # ④ 组装她看到的一切
+        # ①c 【M125】准备上下文期间你又说话了 → 放弃这轮（不调模型、不发、不写历史）
+        if not force and self._user_spoke_since(qq, now_ts):
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：本轮准备期间你又发消息了，放弃这轮（M125）"
+            )
+            return
+
         context_text = await self._gather(umo=umo, qq=qq, now_ts=now_ts)
+
+        # ①d 【M125】组上下文本身也要花时间，组完再确认一次
+        if not force and self._user_spoke_since(qq, now_ts):
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：本轮准备期间你又发消息了，放弃这轮（M125）"
+            )
+            return
 
         if bool(self._g("dry_run", False)):
             logger.info(f"[{PLUGIN_NAME}] [dry_run] 将发给 {umo} 的上下文：\n{context_text}")
@@ -895,7 +923,7 @@ class ProactiveHeartbeat(Star):
             return
 
         # ⑤ 交给她决定
-        decision = await self._ask(context_text=context_text, umo=umo, now_ts=now_ts)
+        decision = await self._ask(context_text=context_text, umo=umo, now_ts=now_ts, force=force)
         if decision is None:
             return  # 调用失败，不记状态，下轮再试
 
@@ -1130,9 +1158,18 @@ class ProactiveHeartbeat(Star):
         except Exception:
             return 0.0
 
+    def _user_spoke_since(self, qq: str, since_ts: float) -> bool:
+        """【M125】自 since_ts 之后你又发过消息吗？只读记忆库，读不到按没说过处理。"""
+        try:
+            ts = self._last_user_ts(qq)
+        except Exception:
+            return False
+        return bool(ts and ts > float(since_ts or 0.0))
+
     # ------------------------------------------------------------------ 让她决定
 
-    async def _ask(self, *, context_text: str, umo: str, now_ts: float | None = None):
+    async def _ask(self, *, context_text: str, umo: str, now_ts: float | None = None,
+                   force: bool = False):
         """把上下文递给她，返回 (文本, 是否已被工具发出去) 或 None（失败）。
 
         **历史自己挂**（`req.contexts`）—— 见 `_ask_pipeline` 里那段长注释：
@@ -1159,8 +1196,14 @@ class ProactiveHeartbeat(Star):
             return (text, False) if text is not None else None
 
         try:
-            return await self._ask_pipeline(prompt, umo, None, now_ts=now_ts)
+            return await self._ask_pipeline(prompt, umo, None, now_ts=now_ts, force=force)
         except Exception as e:
+            if _is_conversation_conflict(e):
+                # 【M125】心跳撞上用户消息：安静放弃，绝不走降级重新问一次再发
+                logger.info(
+                    f"[{PLUGIN_NAME}] {umo} 心跳准备期间会话被你的消息推进，放弃本轮（M125）: {e}"
+                )
+                return None
             logger.error(f"[{PLUGIN_NAME}] Agent Pipeline 失败，转降级: {e}", exc_info=True)
             text = await self._ask_legacy(prompt, umo)
             return (text, False) if text is not None else None
@@ -1275,15 +1318,29 @@ class ProactiveHeartbeat(Star):
         return out
 
     async def _ask_pipeline(self, prompt: str, umo: str, history: list[dict] | None,
-                            now_ts: float | None = None):
+                            now_ts: float | None = None, force: bool = False):
         """走官方 Agent Pipeline 问她一次。
 
         `history` 是当前会话的整份历史；传 None 表示**在这里自己取**
         （`_history_contexts()`），取到后**原样装到 `req.contexts`** ——
         管道不会替我们装，见下面对 `req` 的注释。
         """
+        qq = self._qq_of(umo)
+        round_ts = float(now_ts) if now_ts else time.time()
+        if not force and now_ts is not None and self._user_spoke_since(qq, round_ts):
+            # 【M125】进入管道前你又发消息了 → 安静放弃本轮
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：心跳准备期间你刚发过消息，放弃这轮（M125）"
+            )
+            return None
         if history is None:
             history = await self._history_contexts(umo)
+        # 【M125】读历史也可能花几秒（线上历史很大），读完再确认一次
+        if not force and now_ts is not None and self._user_spoke_since(qq, round_ts):
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：读取历史期间你又发消息了，放弃这轮（M125）"
+            )
+            return None
         session = MessageSession.from_str(umo)
         # 4.30：CronMessageEvent 没了，主动轮事件换成 AgentWakeupEvent。
         # 它要求 platform_meta 与 session.platform_id 一致，所以先解析平台。
@@ -1402,13 +1459,28 @@ class ProactiveHeartbeat(Star):
             f"（{sum(len(json.dumps(m, ensure_ascii=False)) for m in req.contexts)} 字符）| {umo}"
         )
 
-        result = await build_main_agent(
-            event=cron_event,
-            plugin_context=self.context,
-            config=config,
-            provider=provider,
-            req=req,
-        )
+        # 【M125】快照/历史准备完、即将进模型前，再确认一次你还没发新消息
+        if not force and now_ts is not None and self._user_spoke_since(qq, round_ts):
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：进模型前你又发消息了，放弃这轮（M125）"
+            )
+            return None
+        try:
+            result = await build_main_agent(
+                event=cron_event,
+                plugin_context=self.context,
+                config=config,
+                provider=provider,
+                req=req,
+            )
+        except Exception as e:
+            if _is_conversation_conflict(e):
+                # 【M125】build_main_agent 里的 create_event_writer 发现会话已被你的消息推进
+                logger.info(
+                    f"[{PLUGIN_NAME}] {umo} 心跳构建时会话被你的消息推进，放弃本轮（M125）: {e}"
+                )
+                return None
+            raise
         if not result or not result.agent_runner:
             logger.warning(f"[{PLUGIN_NAME}] build_main_agent 无结果: {umo}")
             return None
@@ -1423,8 +1495,23 @@ class ProactiveHeartbeat(Star):
             await result.reset_coro
 
         runner = result.agent_runner
-        async for _ in runner.step_until_done(30):
-            pass
+        try:
+            async for _ in runner.step_until_done(30):
+                pass
+        except Exception as e:
+            if _is_conversation_conflict(e):
+                logger.info(
+                    f"[{PLUGIN_NAME}] {umo} 心跳执行时会话被你的消息推进，放弃本轮（M125）: {e}"
+                )
+                return None
+            raise
+
+        # 【M125】模型思考期间你又说话了 → 这句主动消息已过时，不发也不写历史
+        if not force and now_ts is not None and self._user_spoke_since(qq, round_ts):
+            logger.info(
+                f"[{PLUGIN_NAME}] {umo} 跳过：模型思考期间你又发消息了，放弃发送（M125）"
+            )
+            return None
 
         resp = runner.get_final_llm_resp()
 
